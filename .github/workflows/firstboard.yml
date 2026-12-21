@@ -1,0 +1,129 @@
+name: FORE 主板首板
+on:
+  push:
+    branches: [main]
+    paths:
+      - '*.py'
+      - 'requirements.txt'
+      - 'industries.csv'
+      - '.github/workflows/firstboard.yml'
+  schedule:
+    # UTC. Shanghai close, retries and next morning reconciliation.
+    - cron: '12 9 * * 1-5'
+    - cron: '42 10 * * 1-5'
+    - cron: '52 12 * * 1-5'
+    - cron: '12 0 * * 1-6'
+    - cron: '32,47 1 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: '任务'
+        type: choice
+        options: [close, open]
+        default: close
+      date:
+        description: '补算收盘日 YYYY-MM-DD，留空自动判断。只允许从最近账本向后补。'
+        type: string
+        required: false
+      force:
+        description: '重新核算已有结果'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+concurrency:
+  group: fore-main
+  cancel-in-progress: false
+
+jobs:
+  daily:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      TZ: Asia/Shanghai
+      PYTHONUTF8: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      SCHEDULE: ${{ github.event.schedule }}
+      MODE: ${{ inputs.mode }}
+      INPUT_DATE: ${{ inputs.date }}
+      FORCE: ${{ inputs.force }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 1
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install and test
+        run: |
+          python -m pip install -q -r requirements.txt
+          python -m unittest -v
+      - name: Identify run
+        id: task
+        run: |
+          if [[ "$SCHEDULE" == '32,47 1 * * 1-5' || "$MODE" == open ]]; then
+            echo 'open=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'open=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Restore validated daily files
+        if: steps.task.outputs.open != 'true'
+        uses: actions/cache/restore@v5
+        with:
+          path: .cache
+          key: fore-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fore-v1-
+      - name: Evaluate
+        id: scan
+        env:
+          IS_OPEN: ${{ steps.task.outputs.open }}
+        run: |
+          args=()
+          if [[ "$IS_OPEN" == true ]]; then
+            args+=(--open)
+          elif [[ -n "$INPUT_DATE" ]]; then
+            args+=(--date "$INPUT_DATE")
+          fi
+          if [[ "$FORCE" == true || "$GITHUB_EVENT_NAME" == push ]]; then args+=(--force); fi
+          status=0
+          python -u daily.py "${args[@]}" || status=$?
+          if [[ "$status" -ne 0 && "$status" -ne 2 ]]; then exit "$status"; fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+          if [[ -d reports ]]; then
+            git add -- reports
+            if ! git diff --cached --quiet; then
+              echo 'changed=true' >> "$GITHUB_OUTPUT"
+              file=reports/latest.md
+              if [[ "$IS_OPEN" == true ]]; then file=reports/open/latest.md; fi
+              if [[ -s "$file" ]]; then cat "$file" >> "$GITHUB_STEP_SUMMARY"; fi
+            else
+              echo '结果未变化，跳过提交。' >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
+      - name: Publish reports only
+        if: steps.scan.outputs.changed == 'true'
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m "FORE daily reports $(date +%F)"
+          for attempt in 1 2 3; do
+            if git push origin HEAD:main; then exit 0; fi
+            git pull --rebase origin main
+            sleep 3
+          done
+          exit 1
+      - name: Save daily cache
+        if: always() && steps.task.outputs.open == 'false' && (github.event_name == 'push' || steps.scan.outputs.changed == 'true' || failure())
+        uses: actions/cache/save@v5
+        with:
+          path: .cache
+          key: fore-v1-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Fail visibly on incomplete inputs
+        if: steps.scan.outputs.status == '2'
+        run: |
+          echo '::error::输入不完整或下个交易日尚未确认，请核对运行日志。'
+          exit 2
