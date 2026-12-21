@@ -1,0 +1,9 @@
+.cache/
+__pycache__/
+*.py[cod]
+.venv/
+.env
+*.tmp
+*.zip
+*.parquet
+.pytest_cache/
