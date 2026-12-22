@@ -3,7 +3,6 @@ from __future__ import annotations
 import math
 from statistics import median
 from concurrent.futures import ThreadPoolExecutor
-from collections import defaultdict
 import numpy as np
 import pandas as pd
 import feed
@@ -28,8 +27,7 @@ def thresholds(rate, previous, x):
     return {k:list(v) for k,v in bands.items() if v[0]<=v[1]}
 
 def sector_map(d,sec,idx,sealed):
-    # For each sealed stock, regress market-adjusted returns on the best related
-    # industry index using only the 60 sessions ending on the day before T.
+    # Match by residual correlation over the 60 sessions immediately before T.
     dates=range(idx-60,idx)
     v=d[d.t.between(idx-60,idx-1)&d.regular]
     rr=v.assign(r=100*(v.close/v.pc-1)).pivot(index='t',columns='code',values='r').reindex(dates)
@@ -121,7 +119,7 @@ def snapshot(d,s,days,t,turn=feed.turnover,mapping=None):
             oneword=False,pos=float(pos),vr5=vr5,quality=quality,industry=ind,industry_peers=others,
             group=family,peers=peers,leader=leader,turn=None,cap=None,vol=int(r.volume)))
     def add_turn(x):
-        if x['quality']>=2 and (x['industry_peers'] or not x['industry']):
+        if x['quality']>=2 and x['industry_peers']:
             try:
                 v=turn(x['code'],day,x['close'])
                 if v is not None and math.isfinite(v) and v>0:
@@ -131,16 +129,20 @@ def snapshot(d,s,days,t,turn=feed.turnover,mapping=None):
     with ThreadPoolExecutor(6) as pool:
         list(pool.map(add_turn,records))
     choices=[]
+    unmapped=[]
     for x in records:
-        if x['quality']>=2 and (x['industry_peers'] or not x['industry']):
+        if x['quality']>=2 and not x['industry']:
+            unmapped.append(x['code'])
+        if x['quality']>=2 and x['industry_peers']:
             if x['turn'] is None:
                 pending.append('M2 换手缺失 '+x['code'])
-            elif 8<=x['turn']<15 and 50<=x['cap']<150 and not x['industry']:
-                pending.append('M2 行业未覆盖 '+x['code'])
         x['bands']=thresholds(m['rate'],m['prev_rate'],x)
         if x['bands']:
             choices.append(x)
-    return dict(date=day,market=m,universe=info,candidates=sorted(choices,key=lambda x:(-x['amount'],x['code'])),pending=pending)
+    result=dict(date=day,market=m,universe=info,candidates=sorted(choices,key=lambda x:(-x['amount'],x['code'])),pending=pending)
+    if unmapped:
+        result['unmapped']=unmapped
+    return result
 
 def check_open(data,q,blocked=False):
     """Only opens, reference prices and risk flags. Do not inspect lows or closes."""

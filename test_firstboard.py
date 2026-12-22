@@ -108,6 +108,12 @@ class Gates(unittest.TestCase):
         self.assertAlmostEqual(end['cash'],100000+19800-fee(19800,True)-19200-fee(19200))
 
 class Operations(unittest.TestCase):
+    def setUp(self):
+        # Synthetic bars must not appear alongside live results in Action logs.
+        output=patch('builtins.print')
+        output.start()
+        self.addCleanup(output.stop)
+
     def test_open_staleness(self):
         with patch.object(feed,'get',return_value=b'v_sh600001="";'):
             with self.assertRaises(ValueError):
@@ -132,5 +138,51 @@ class Operations(unittest.TestCase):
                 (root/'latest.json').write_text(json.dumps(data))
                 with self.assertRaises(ValueError):
                     daily.morning(day,root,at,True)
+    def test_replay_and_catchup(self):
+        import pandas as pd
+        days=[f'2026-12-{day}' for day in [18,21,22]]
+        def snap(d,s,days,i,turn):
+            sig=signal(item())
+            sig.update(date=days[i],market=dict(gate=True,first=1,touched=4,sealed=3,failed=1,rate=25.,
+                       prev_rate=20.,height=3,breadth=60.,premium=1.,score=4))
+            sig['candidates']=[]
+            if i==0:
+                x=item()
+                x.update(bands={'C':[950,969]})
+                sig['candidates']=[x]
+            return sig
+        frame=pd.DataFrame([dict(op(960),code='600001',low=950,close=1000,t=1),
+                            dict(op(990),code='600001',low=980,close=1010,t=2)])
+        with tempfile.TemporaryDirectory() as tmp,patch.object(daily,'snapshot',side_effect=snap),patch.object(daily,'prepare',side_effect=lambda x:x):
+            dest=Path(tmp)
+            daily.replay(days[:2],days[2],frame,None,dest,days[1])
+            b=(dest/'latest.json').read_bytes()
+            daily.replay(days[:2],days[2],frame,None,dest,days[1])
+            self.assertEqual(b,(dest/'latest.json').read_bytes())
+            data=daily.replay(days,'2026-12-23',frame,None,dest,days[2])
+            self.assertEqual(data['account']['orders'],1)
+            self.assertEqual(data['account']['closed'],1)
+            self.assertEqual(data['exits'][0]['sell'],days[2])
+            self.assertEqual(data['start'],days[1])
+            (dest/(days[1]+'.json')).unlink()
+            with self.assertRaises(ValueError):
+                daily.replay(days,'2026-12-23',frame,None,dest,days[2])
+
+    def test_valid_and_stale_quotes(self):
+        fields=['']*52
+        fields[1:6]=['样本','600001','10','10','9.60']
+        fields[47:49]=['11.00','9.00']
+        for stamp,ok in [('20261222092458',False),('20261221093200',False),('20261222093200',True)]:
+            fields[30]=stamp
+            payload=('~'.join(fields)).encode('gbk')
+            with patch.object(feed,'get',return_value=payload):
+                if ok:
+                    q=feed.opening({'600001'},'2026-12-22')
+                    self.assertEqual(q['600001']['open'],960)
+                    self.assertEqual(q['600001']['pc'],1000)
+                else:
+                    with self.assertRaises(ValueError):
+                        feed.opening({'600001'},'2026-12-22')
+
 if __name__=='__main__':
     unittest.main()

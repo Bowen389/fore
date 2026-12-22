@@ -14,6 +14,7 @@ on:
     - cron: '52 12 * * 1-5'
     - cron: '12 0 * * 1-6'
     - cron: '32,47 1 * * 1-5'
+    - cron: '11 2,5 * * 1-5'
   workflow_dispatch:
     inputs:
       mode:
@@ -65,7 +66,7 @@ jobs:
       - name: Identify run
         id: task
         run: |
-          if [[ "$SCHEDULE" == '32,47 1 * * 1-5' || "$MODE" == open ]]; then
+          if [[ "$SCHEDULE" == '32,47 1 * * 1-5' || "$SCHEDULE" == '11 2,5 * * 1-5' || "$MODE" == open ]]; then
             echo 'open=true' >> "$GITHUB_OUTPUT"
           else
             echo 'open=false' >> "$GITHUB_OUTPUT"
@@ -92,14 +93,20 @@ jobs:
           status=0
           python -u daily.py "${args[@]}" || status=$?
           if [[ "$status" -ne 0 && "$status" -ne 2 ]]; then exit "$status"; fi
+          if [[ "$GITHUB_EVENT_NAME" == push && "$status" == 0 ]]; then
+            # A release during the session also fills a missing opening report.
+            python -u daily.py --open || status=$?
+          fi
           echo "status=$status" >> "$GITHUB_OUTPUT"
           if [[ -d reports ]]; then
             git add -- reports
             if ! git diff --cached --quiet; then
               echo 'changed=true' >> "$GITHUB_OUTPUT"
-              file=reports/latest.md
-              if [[ "$IS_OPEN" == true ]]; then file=reports/open/latest.md; fi
-              if [[ -s "$file" ]]; then cat "$file" >> "$GITHUB_STEP_SUMMARY"; fi
+              for file in reports/latest.md reports/open/latest.md; do
+                if [[ -s "$file" ]] && ! git diff --cached --quiet -- "$file"; then
+                  cat "$file" >> "$GITHUB_STEP_SUMMARY"
+                fi
+              done
             else
               echo '结果未变化，跳过提交。' >> "$GITHUB_STEP_SUMMARY"
             fi
@@ -123,7 +130,7 @@ jobs:
           path: .cache
           key: fore-v1-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Fail visibly on incomplete inputs
-        if: steps.scan.outputs.status == '2'
+        if: steps.scan.outputs.status != '' && steps.scan.outputs.status != '0'
         run: |
           echo '::error::输入不完整或下个交易日尚未确认，请核对运行日志。'
           exit 2

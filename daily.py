@@ -5,7 +5,7 @@ import datetime as dt
 from pathlib import Path
 import feed
 from report import OUT,read,publish
-from strategy import prepare,snapshot
+from strategy import prepare,snapshot,check_open
 from account import as_open,make_plan,blank,settle
 
 def replay(days,nxt,d,s,out,first,turn=feed.turnover):
@@ -17,6 +17,7 @@ def replay(days,nxt,d,s,out,first,turn=feed.turnover):
         start=prior.get('start',prior['date'])
         sig=prior['signal']
         a=prior['account']
+        warnings=prior.get('history_issues',[])[:]
         if sig['date']!=days[idx-1] or prior['date']!=sig['date']:
             raise ValueError('上一交易日档案日期错误')
     else:
@@ -26,20 +27,24 @@ def replay(days,nxt,d,s,out,first,turn=feed.turnover):
             raise ValueError('缺少上一交易日档案，禁止重置模拟账户')
         sig=snapshot(d,s,days,idx-1,turn)
         a=blank()
+        warnings=[]
     for i in range(idx,len(days)):
         day=days[i]
         bars=d.loc[d.t==i].set_index('code').to_dict('index')
         plan,reason=make_plan(sig,as_open(bars),a)
+        if sig['pending'] and reason.startswith('补充模块待核验'):
+            warnings.append(day)
         a,orders,exits=settle(a,plan,bars,day)
         sig=snapshot(d,s,days,i,turn)
         data=dict(schema=1,start=start,date=day,next_session=days[i+1] if i+1<len(days) else nxt,
                   signal=sig,account=a,orders=orders,exits=exits,reason=reason,complete=not sig['pending'])
+        if warnings:
+            data['history_issues']=warnings[:]
         if not data['complete'] and (out/(day+'.json')).exists() and read(out/(day+'.json'))['complete']:
             raise ValueError('本次输入不全，保留已有完整结果')
         publish(out,data)
         if not data['complete']:
-            print(day,'输入待核，不跨过缺失日回放',sig['pending'],flush=True)
-            return data
+            print(day,'补充模块待核验',sig['pending'],flush=True)
         m=sig['market']
         print(day,'封板',m['sealed'],'炸板',m['failed'],'候选',len(sig['candidates']),'完整',data['complete'],flush=True)
     return data
@@ -70,8 +75,42 @@ def morning(day,out,now,force):
             codes.update(x['peers'])
     q=feed.opening(codes,day)
     plan,reason=make_plan(sig,q,latest['account'])
-    publish(out,dict(date=day,checked=now.isoformat(timespec='seconds'),signal_date=sig['date'],
-                     orders=plan,reason=reason,complete=not sig['pending']),opening=True)
+    ranked=check_open(sig,q,blocked)
+    passed={(x['code'],x['source']) for x in ranked}
+    selected={(x['code'],x['source']) for x in plan}
+    rows=[]
+    for x in sig['candidates']:
+        c=x['code']
+        data=q.get(c,{})
+        op=data.get('open')
+        for mod,(lo,hi) in x['bands'].items():
+            key=(c,mod)
+            if mod!='C' and blocked:
+                status='上日持有 C，暂停补位'
+            elif mod!='C' and reason=='优先 C':
+                status='当日 C 优先'
+            elif data.get('pc')!=x['close'] or not op:
+                status='参考价变化或无开盘'
+            elif not lo<=op<=hi:
+                status='区间外'
+            elif key in selected:
+                status='入选模拟委托'
+            elif key not in passed:
+                status='未通过交易或同伴条件'
+            elif sig['pending'] and mod!='C':
+                status='补充模块待核'
+            else:
+                status='排序或仓位限制'
+            rows.append(dict(code=c,name=x['name'],source=mod,close=x['close'],open=op,
+                             low=lo,high=hi,status=status))
+    checked=dt.datetime.now(feed.CN)
+    if checked.date()!=now.date():
+        checked=now
+    publish(out,dict(date=day,checked=checked.isoformat(timespec='seconds'),signal_date=sig['date'],
+                     orders=plan,reason=reason,complete=not sig['pending'],rows=rows,quotes=q,
+                     held=[{k:p.get(k) for k in ('code','name','source','qty','buy')} for p in latest['account']['held']]),
+            opening=True)
+    print(day,'开盘报价',len(q),'模拟委托',len(plan),reason)
     return 0 if latest['complete'] else 2
 
 def main():
@@ -118,7 +157,7 @@ def main():
             first=days[idx+int(last['complete'])]
         if days.index(first)<67:
             raise ValueError('补算区间较长，请指定中间交易日分段补齐')
-    if a.date and first<'2025-04-21':
+    if days[days.index(first)-1]<'2025-04-21':
         p.error('在线版按 2024H2 的可用日期限制。更早日期请用历史快照复核。')
     d,s=feed.history(days)
     result=replay(days,nxt,d,s,a.out,first)

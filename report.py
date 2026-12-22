@@ -34,6 +34,8 @@ def render(d):
         lines+=['**收盘仍持有 C，下一交易日 M2 和 W2 仅展示，暂停补位。**','']
     else:
         lines+=['C 有开盘候选时只做 C。无 C 候选且上日未持有 C 时，M2 和 W2 才参与合并排序。','']
+    if s.get('unmapped'):
+        lines+=['> 历史行业表未覆盖，以下股票跳过 M2 初筛，保留其他模块的独立判断。'+'、'.join(s['unmapped']),'']
     if s['pending']:
         lines+=['> 待核验项　'+'、'.join(s['pending']),'']
     for mod,label in [('C','低位低开'),('M2','温和低开'),('W2','弱转强')]:
@@ -66,6 +68,8 @@ def render(d):
         lines+=[f"- 已退出 {r['code']} {r['name']}，{r['qty']} 股，收盘 {money(r['price'])} 元，净盈亏 {r['profit']:+,.2f} 元。"]
     for r in a['held']:
         lines+=[f"- 持有 {r['source']} · {r['code']} {r['name']}，{r['buy']} 模拟买入 {r['qty']} 股，成本价未含费 {money(r['price'])} 元。{r.get('delay','下一可卖交易日收盘退出')}。"]
+    if d.get('history_issues'):
+        lines+=['','> 以下日期补充模块行情未补齐，已暂停当日补位。模拟账本保留这些缺口。'+'、'.join(d['history_issues'])]
     lines+=['',f"模拟现金 {a['cash']:,.2f} 元，权益 {a['equity']:,.2f} 元。累计委托 {a['orders']}，成交 {a['fills']}，平仓 {a['closed']}，盈利 {a['wins']}。",'',
         '只用于研究。盘后账本以通达信日线独立回放，未连接券商。M2 以历史行业快照为准，未映射的同伴不参与行业中位数。']
     return '\n'.join(lines)+'\n'
@@ -77,7 +81,17 @@ def publish(out,d,opening=False):
         note=f"使用 {d['signal_date']} 的收盘预选。北京时间 {d['checked']} 复核。{d['reason']}。"
         if not d['complete']:
             note+=' 部分数据待核，补充模块暂停。'
-        md='\n'.join([title,'',note,'']+fmt_orders(d['orders'],True)+['','仅模拟排序，开盘后任务可能延迟。盘后用完整行情核对，未成交不替补。',''])
+        lines=[title,'',note,'']+fmt_orders(d['orders'],True)
+        for p in d['held']:
+            lines+=['',f"上日模拟持仓 {p['code']} {p['name']}，{p['qty']} 股。按收盘退出规则处理，停牌或收盘跌停顺延。"]
+        if d['rows']:
+            lines+=['','## 逐只核对','','| 模块 | 股票 | 首板收盘 | 开盘区间 | 正式开盘 | 结果 |',
+                    '|---|---|---:|---|---:|---|']
+            for r in sorted(d['rows'],key=lambda x:x['source']):
+                op=money(r['open']) if r['open'] else '—'
+                lines.append(f"| {r['source']} | {r['code']} {r['name']} | {money(r['close'])} | {money(r['low'])}～{money(r['high'])} | {op} | {r['status']} |")
+        lines+=['','仅核对正式开盘价。暂停补位的候选无需取价，以横线标记。盘后用日线确认模拟成交，未成交不替补。','']
+        md='\n'.join(lines)
         out=out/'open'
     else:
         md=render(d)
